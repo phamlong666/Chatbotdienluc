@@ -85,28 +85,35 @@ def load_data():
 # 3. HÀM CHUẨN HÓA & TÌM KIẾM TẦNG 1 (GOOGLE SHEET)
 # =========================================
 def normalize_text(text: str) -> str:
-    """Chuyển về chữ thường, bỏ dấu tiếng Việt, gộp khoảng trắng"""
+    """Chuyển chữ thường, bỏ dấu, tách chữ-số để khớp cả 'qd1515' lẫn '1515/QĐ-NPC'"""
     text = str(text).lower()
     text = unicodedata.normalize("NFD", text)
     text = "".join(ch for ch in text if unicodedata.category(ch) != "Mn")
     text = text.replace("đ", "d")
-    text = re.sub(r"\s+", " ", text).strip()
-    return text
+    # Tách ranh giới giữa chữ cái và chữ số (vd: qd1515 -> qd 1515, 110kv -> 110 kv)
+    text = re.sub(r"([a-z])([0-9])", r"\1 \2", text)
+    text = re.sub(r"([0-9])([a-z])", r"\1 \2", text)
+    text = re.sub(r"[^a-z0-9]+", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+def compact_alnum(text: str) -> str:
+    """Nén toàn bộ chữ và số thành chuỗi liền nhau để khớp từ khóa viết liền như 'qd1515'"""
+    return re.sub(r"[^a-z0-9]+", "", normalize_text(text))
 
 def expand_query_tokens(question: str) -> list[str]:
     """Tách từ khóa câu hỏi và mở rộng theo từ điển viết tắt ngành điện"""
     norm_q = normalize_text(question)
-    base_tokens = [tok for tok in re.findall(r"[a-z0-9]+", norm_q) if len(tok) > 1 or tok.isdigit()]
+    base_tokens = [tok for tok in norm_q.split() if len(tok) > 1 or tok.isdigit()]
     expanded = set(base_tokens)
 
-    # Kiểm tra cụm từ viết tắt/đồng nghĩa
     for key, val in SYNONYM_MAP.items():
-        if re.search(rf"\b{re.escape(key)}\b", norm_q):
-            expanded.update(val.split())
+        norm_key = normalize_text(key)
+        if re.search(rf"\b{re.escape(norm_key)}\b", norm_q):
+            expanded.update(normalize_text(val).split())
 
     for tok in base_tokens:
         if tok in SYNONYM_MAP:
-            expanded.update(SYNONYM_MAP[tok].split())
+            expanded.update(normalize_text(SYNONYM_MAP[tok]).split())
 
     return list(expanded)
 
@@ -126,21 +133,26 @@ def search_relevant_context(question: str, data: dict, max_rows: int = 40) -> tu
     """
     keywords = expand_query_tokens(question)
     norm_q = normalize_text(question)
+    compact_q = compact_alnum(question)
     matched_blocks = []
     has_direct_match = False
 
     for sheet_name, df in data.items():
         raw_rows = df.astype(str).agg(" | ".join, axis=1)
         norm_rows = raw_rows.apply(normalize_text)
+        compact_rows = raw_rows.apply(compact_alnum)
 
-        def score_row(norm_txt: str) -> int:
+        def score_row(idx: int) -> int:
+            norm_txt = norm_rows.iloc[idx]
+            comp_txt = compact_rows.iloc[idx]
             score = sum(1 for kw in keywords if re.search(rf"\b{re.escape(kw)}\b", norm_txt))
-            # Thưởng thêm điểm nếu cụm từ hỏi xuất hiện liên tiếp
+            if len(compact_q) >= 3 and compact_q in comp_txt:
+                score += 6
             if len(norm_q) >= 4 and norm_q in norm_txt:
                 score += 5
             return score
 
-        scores = norm_rows.apply(score_row)
+        scores = pd.Series([score_row(i) for i in range(len(raw_rows))], index=raw_rows.index)
         top_indices = scores[scores > 0].sort_values(ascending=False).head(max_rows).index
 
         if len(top_indices) > 0:
@@ -179,7 +191,6 @@ def build_chat_history_text(messages: list[dict], max_turns: int = 6) -> str:
     lines = []
     for m in recent:
         role_label = "Người dùng" if m["role"] == "user" else "Mắt Nâu"
-        # Rút gọn tin nhắn bot dài để giữ prompt gọn và tập trung
         content = m["content"]
         if len(content) > 600:
             content = content[:600] + "..."
